@@ -6,6 +6,21 @@ import { encode, mockFetch, pendingBody, trackTimers } from './helpers.js';
 
 const readers = ['jsonWithTimeout', 'textWithTimeout', 'arrayBufferWithTimeout', 'blobWithTimeout', 'bytesWithTimeout'];
 
+function trackAbortListeners(t, controller) {
+    const listeners = new Set();
+    const add = controller.signal.addEventListener.bind(controller.signal);
+    const remove = controller.signal.removeEventListener.bind(controller.signal);
+    t.mock.method(controller.signal, 'addEventListener', (type, listener, options) => {
+        if (type === 'abort') listeners.add(listener);
+        add(type, listener, options);
+    });
+    t.mock.method(controller.signal, 'removeEventListener', (type, listener, options) => {
+        if (type === 'abort') listeners.delete(listener);
+        remove(type, listener, options);
+    });
+    return listeners;
+}
+
 test('five native conversions retain values and clear successful-read timers', async t => {
     const timers = trackTimers(t);
     mockFetch(t, async () => new Response('{"value":7}', { headers: { 'Content-Type': 'application/json' } }));
@@ -164,6 +179,110 @@ test('external abort listeners are released after manual body reading or cancell
             const reader = response.body.getReader();
             while (!(await reader.read()).done) {}
             reader.releaseLock();
+        }
+        assert.equal(listeners.size, 0);
+    }
+});
+
+test('external abort rejects an unconsumed clone after the source branch reaches EOF', async t => {
+    const body = pendingBody();
+    const controller = new AbortController();
+    mockFetch(t, async () => new Response(body.stream));
+    const response = await makeHttpRequest('https://example.test', 'GET', null, null, null, 0, controller.signal);
+    const clone = response.clone();
+    body.controller.enqueue(encode('buffered'));
+    body.controller.close();
+    assert.equal(await response.text(), 'buffered');
+    const reason = new Error('abort after source EOF');
+    controller.abort(reason);
+    await assert.rejects(clone.text(), error => error === reason);
+});
+
+test('external abort rejects the original response after a clone reaches EOF', async t => {
+    const body = pendingBody();
+    const controller = new AbortController();
+    mockFetch(t, async () => new Response(body.stream));
+    const response = await makeHttpRequest('https://example.test', 'GET', null, null, null, 0, controller.signal);
+    const clone = response.clone();
+    body.controller.enqueue(encode('buffered'));
+    body.controller.close();
+    assert.equal(await clone.text(), 'buffered');
+    const reason = new Error('abort after clone EOF');
+    controller.abort(reason);
+    await assert.rejects(response.text(), error => error === reason);
+});
+
+test('external abort still rejects an unconsumed clone after nested branches reach EOF', async t => {
+    const body = pendingBody();
+    const controller = new AbortController();
+    mockFetch(t, async () => new Response(body.stream));
+    const response = await makeHttpRequest('https://example.test', 'GET', null, null, null, 0, controller.signal);
+    const clone = response.clone();
+    const nested = clone.clone();
+    body.controller.enqueue(encode('buffered'));
+    body.controller.close();
+    assert.equal(await response.text(), 'buffered');
+    assert.equal(await clone.text(), 'buffered');
+    const reason = new Error('abort after nested EOF');
+    controller.abort(reason);
+    await assert.rejects(nested.text(), error => error === reason);
+});
+
+test('saved headers references stay live across clone and stay isolated from clone headers', async t => {
+    mockFetch(t, async () => new Response('name=Ada', {
+        headers: { 'Content-Type': 'text/plain', 'X-Tag': 'base' },
+    }));
+    const response = await makeHttpRequest('https://example.test');
+    const saved = response.headers;
+    const clone = response.clone();
+    const formClone = response.clone();
+    assert.equal(response.headers, saved);
+    assert.notEqual(clone.headers, saved);
+    assert.notEqual(formClone.headers, saved);
+    assert.notEqual(formClone.headers, clone.headers);
+    clone.headers.set('X-Tag', 'clone');
+    clone.headers.set('Content-Type', 'text/csv');
+    formClone.headers.set('Content-Type', 'application/x-www-form-urlencoded');
+    assert.equal(saved.get('X-Tag'), 'base');
+    assert.equal(saved.get('Content-Type'), 'text/plain');
+    saved.set('X-Tag', 'live');
+    saved.set('Content-Type', 'application/json');
+    assert.equal(response.headers, saved);
+    assert.equal(clone.headers.get('X-Tag'), 'clone');
+    assert.equal(clone.headers.get('Content-Type'), 'text/csv');
+    assert.equal(formClone.headers.get('X-Tag'), 'base');
+    assert.equal(formClone.headers.get('Content-Type'), 'application/x-www-form-urlencoded');
+    const blob = await response.blob();
+    assert.equal(blob.type, 'application/json');
+    assert.equal(await blob.text(), 'name=Ada');
+    const form = await formClone.formData();
+    assert.equal(form.get('name'), 'Ada');
+    const cloneBlob = await clone.blobWithTimeout(1000);
+    assert.equal(cloneBlob.type, 'text/csv');
+    assert.equal(await cloneBlob.text(), 'name=Ada');
+});
+
+test('all finished clone branches release the external abort listener', async t => {
+    for (const mode of ['read', 'cancel']) {
+        const controller = new AbortController();
+        const listeners = trackAbortListeners(t, controller);
+        const body = pendingBody();
+        mockFetch(t, async () => new Response(body.stream));
+        const response = await makeHttpRequest('https://example.test', 'GET', null, null, null, 0, controller.signal);
+        assert.equal(listeners.size, 1);
+        const clone = response.clone();
+        const nested = clone.clone();
+        assert.equal(listeners.size, 1);
+        if (mode === 'read') {
+            body.controller.enqueue(encode('finished'));
+            body.controller.close();
+            assert.equal(await response.text(), 'finished');
+            assert.equal(listeners.size, 1);
+            assert.equal(await clone.text(), 'finished');
+            assert.equal(listeners.size, 1);
+            assert.equal(await nested.text(), 'finished');
+        } else {
+            await Promise.all([response.body.cancel(), clone.body.cancel(), nested.body.cancel()]);
         }
         assert.equal(listeners.size, 0);
     }

@@ -75,18 +75,46 @@ export async function makeHttpRequest(
     // headers getter 或 JSON.toJSON 也可能在准备参数时触发取消。
     if (signal?.aborted) abort();
 
+    let fetched: Response | undefined;
+    const cancelFetchedBody = (reason: unknown) => {
+        if (fetched?.body == null) return;
+        try {
+            void fetched.body.cancel(reason).catch(() => {});
+        } catch {
+            // 清理失败不应覆盖原始请求错误或中止原因。
+        }
+    };
     try {
         const response = await withTimeout(async () => {
             const response = await fetch(url, { method, headers, body: requestBody, signal: controller.signal });
+            fetched = response;
             if (controller.signal.aborted) {
-                void response.body?.cancel(controller.signal.reason).catch(() => {});
+                fetched = undefined;
+                try {
+                    void response.body?.cancel(controller.signal.reason).catch(() => {});
+                } catch {
+                    // 清理失败不应覆盖原始中止原因。
+                }
                 throw controller.signal.reason;
             }
             return response;
         }, timeoutMs, `Request timeout after ${timeoutMs}ms`, controller.signal, reason => controller.abort(reason));
-        return ExtendedResponse.create(response, controller.signal, cleanup);
+        if (controller.signal.aborted) {
+            cancelFetchedBody(controller.signal.reason);
+            fetched = undefined;
+            throw controller.signal.reason;
+        }
+        const extended = ExtendedResponse.create(response, controller.signal, cleanup);
+        fetched = undefined;
+        return extended;
     } catch (error) {
-        cleanup();
+        try {
+            cleanup();
+        } catch {
+            // 清理失败不应覆盖原始请求错误或中止原因。
+        }
+        cancelFetchedBody(error);
+        fetched = undefined;
         throw error;
     }
 }

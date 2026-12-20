@@ -4,17 +4,34 @@ type ByteStream = ReadableStream<Uint8Array<ArrayBuffer>>;
 export function manageBody(source: ByteStream, onFinished: () => void = () => {}, readImmediately = false) {
     const reader = source.getReader();
     let finished = false;
+    let cleaned = false;
     let controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>;
     let pending = readImmediately ? reader.read() : undefined;
     // 中止可能发生在下游首次 pull 之前，仍需接住预先开始的读取失败。
     pending?.catch(() => {});
 
     const finish = () => {
-        reader.releaseLock();
-        onFinished();
+        if (cleaned) return;
+        cleaned = true;
+        try {
+            reader.releaseLock();
+        } catch {
+            // 清理失败不应覆盖原始读取或中止错误。
+        }
+        try {
+            onFinished();
+        } catch {
+            // 清理失败不应覆盖原始读取或中止错误。
+        }
     };
     const cancelSource = (reason: unknown): Promise<void> => {
-        const cancellation = reader.cancel(reason);
+        let cancellation: Promise<void>;
+        try {
+            cancellation = reader.cancel(reason);
+        } catch (error) {
+            finish();
+            return Promise.reject(error);
+        }
         finish();
         return cancellation;
     };
@@ -36,7 +53,11 @@ export function manageBody(source: ByteStream, onFinished: () => void = () => {}
             } catch (error) {
                 if (finished) return;
                 finished = true;
-                controller.error(error);
+                try {
+                    controller.error(error);
+                } catch {
+                    // 转发流清理失败不应掩盖原始读取错误。
+                }
                 finish();
             }
         },
@@ -52,7 +73,11 @@ export function manageBody(source: ByteStream, onFinished: () => void = () => {}
         abort(reason: unknown) {
             if (finished) return;
             finished = true;
-            controller.error(reason);
+            try {
+                controller.error(reason);
+            } catch {
+                // 已结束的转发流不应掩盖原始中止错误。
+            }
             // 原生 tee 的 cancel Promise 可能等待兄弟分支，不能据此阻塞超时返回。
             void cancelSource(reason).catch(() => {});
         },

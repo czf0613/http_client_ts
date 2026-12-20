@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { joinUrlWithParams, makeHttpRequest } from '../dist/index.js';
-import { mockFetch, trackTimers } from './helpers.js';
+import { mockFetch, pendingBody, trackTimers } from './helpers.js';
 
 test('query parameters merge, replace matching keys, and precede fragments', () => {
     assert.equal(joinUrlWithParams('/items?old=1&old=2&keep=yes#details', { old: 3, q: 'hello world', enabled: true }),
@@ -121,4 +121,20 @@ test('abort during body serialization still prevents the request', async t => {
     const body = { toJSON() { controller.abort(reason); return { value: 1 }; } };
     await assert.rejects(makeHttpRequest('https://example.test', 'POST', null, null, body, 0, controller.signal), error => error === reason);
     assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('abort in the microtask before settling cancels the fetched response body', async t => {
+    const timers = trackTimers(t);
+    const body = pendingBody();
+    let resolveFetch;
+    mockFetch(t, () => new Promise(resolve => { resolveFetch = resolve; }));
+    const controller = new AbortController();
+    const reason = new Error('abort before settling');
+    const pending = makeHttpRequest('https://example.test', 'GET', null, null, null, 1000, controller.signal);
+    resolveFetch(new Response(body.stream));
+    queueMicrotask(() => controller.abort(reason));
+    await assert.rejects(pending, error => error === reason);
+    assert.equal(body.cancellations.length, 1);
+    assert.equal(body.cancellations[0], reason);
+    assert.equal(timers.size, 0);
 });
